@@ -140,10 +140,42 @@ class AuthResult {
   factory AuthResult.fail(String message) => AuthResult._(false, null, message);
 }
 
+class AreaItem {
+  final int id;
+  final String name;
+  AreaItem({required this.id, required this.name});
+}
+
+class CustomerItem {
+  final int id;
+  final String? code;
+  final String name;
+  final String? phone;
+  final String? address;
+  final int? areaId;
+  final String? areaName;
+  final double balance;
+  final int isActive;
+
+  CustomerItem({
+    required this.id,
+    this.code,
+    required this.name,
+    this.phone,
+    this.address,
+    this.areaId,
+    this.areaName,
+    required this.balance,
+    required this.isActive,
+  });
+}
+
 // ==================== Auth Service ====================
 class AuthService {
   static Future<AuthResult> login(String username, String password) async {
     final db = await DatabaseHelper.instance.database;
+    await DatabaseHelper.instance.ensureDefaultData(db);
+
     final trimmed = username.trim();
 
     if (trimmed.isEmpty || password.isEmpty) {
@@ -173,7 +205,6 @@ class AuthService {
     final userId = row['id'] as int;
     final roleId = row['role_id'] as int;
 
-    // الدور
     final roleRows = await db.query(
       'roles',
       where: 'id = ?',
@@ -184,16 +215,13 @@ class AuthService {
         ? roleRows.first['name'] as String
         : 'unknown';
 
-    // الصلاحيات
     final permRows = await db.rawQuery('''
       SELECT p.code FROM permissions p
       INNER JOIN role_permissions rp ON rp.permission_id = p.id
       WHERE rp.role_id = ?
     ''', [roleId]);
-    final permissions =
-        permRows.map((e) => e['code'] as String).toList();
+    final permissions = permRows.map((e) => e['code'] as String).toList();
 
-    // سجل التدقيق
     await db.insert('audit_log', {
       'user_id': userId,
       'action': 'login',
@@ -227,6 +255,222 @@ class AuthService {
   }
 }
 
+// ==================== Price Service ====================
+class PriceService {
+  static Future<double> getEffectivePrice({
+    int? serviceTypeId,
+    int? areaId,
+  }) async {
+    final db = await DatabaseHelper.instance.database;
+    await DatabaseHelper.instance.ensureDefaultData(db);
+
+    final today = DateTime.now().toIso8601String().substring(0, 10);
+
+    final rows = await db.rawQuery('''
+      SELECT price_per_1000l FROM price_list
+      WHERE (service_type_id = ? OR service_type_id IS NULL)
+        AND (area_id = ? OR area_id IS NULL)
+        AND effective_from <= ?
+        AND (effective_to IS NULL OR effective_to >= ?)
+      ORDER BY
+        CASE WHEN service_type_id IS NOT NULL THEN 0 ELSE 1 END,
+        CASE WHEN area_id IS NOT NULL THEN 0 ELSE 1 END,
+        effective_from DESC
+      LIMIT 1
+    ''', [serviceTypeId, areaId, today, today]);
+
+    if (rows.isNotEmpty) {
+      return (rows.first['price_per_1000l'] as num).toDouble();
+    }
+
+    final setting = await db.query(
+      'app_settings',
+      where: 'key = ?',
+      whereArgs: ['default_price_per_1000l'],
+      limit: 1,
+    );
+    if (setting.isNotEmpty) {
+      return double.tryParse(setting.first['value'] as String) ?? 2300.0;
+    }
+    return 2300.0;
+  }
+
+  static Future<String?> setPrice({
+    required AppUser user,
+    required double pricePer1000l,
+    int? serviceTypeId,
+    int? areaId,
+  }) async {
+    if (!user.can('price.manage')) {
+      return 'ليس لديك صلاحية تعديل الأسعار';
+    }
+    if (pricePer1000l <= 0) {
+      return 'السعر يجب أن يكون أكبر من صفر';
+    }
+
+    final db = await DatabaseHelper.instance.database;
+    final today = DateTime.now().toIso8601String().substring(0, 10);
+
+    await db.insert('price_list', {
+      'service_type_id': serviceTypeId,
+      'area_id': areaId,
+      'price_per_1000l': pricePer1000l,
+      'effective_from': today,
+      'created_by': user.id,
+    });
+
+    await db.insert('audit_log', {
+      'user_id': user.id,
+      'action': 'price.update',
+      'entity': 'price_list',
+      'details':
+          'تحديث السعر إلى $pricePer1000l لكل 1000 لتر (خدمة: $serviceTypeId، منطقة: $areaId)',
+    });
+
+    return null;
+  }
+}
+
+// ==================== Customer Service ====================
+class CustomerService {
+  static Future<List<AreaItem>> getAreas() async {
+    final db = await DatabaseHelper.instance.database;
+    final rows = await db.query('areas', orderBy: 'name ASC');
+    return rows
+        .map((r) => AreaItem(id: r['id'] as int, name: r['name'] as String))
+        .toList();
+  }
+
+  static Future<String?> addArea(AppUser user, String name) async {
+    if (!user.can('customer.create')) return 'لا تملك صلاحية إضافة مناطق';
+    final trimmed = name.trim();
+    if (trimmed.isEmpty) return 'أدخل اسم المنطقة';
+
+    final db = await DatabaseHelper.instance.database;
+    final exists = await db.query('areas',
+        where: 'name = ?', whereArgs: [trimmed], limit: 1);
+    if (exists.isNotEmpty) return 'المنطقة موجودة مسبقاً';
+
+    await db.insert('areas', {'name': trimmed});
+    return null;
+  }
+
+  static Future<List<CustomerItem>> getCustomers({String search = ''}) async {
+    final db = await DatabaseHelper.instance.database;
+    final q = search.trim();
+
+    List<Map<String, Object?>> rows;
+    if (q.isEmpty) {
+      rows = await db.rawQuery('''
+        SELECT c.*, a.name AS area_name
+        FROM customers c
+        LEFT JOIN areas a ON a.id = c.area_id
+        ORDER BY c.id DESC
+      ''');
+    } else {
+      rows = await db.rawQuery('''
+        SELECT c.*, a.name AS area_name
+        FROM customers c
+        LEFT JOIN areas a ON a.id = c.area_id
+        WHERE c.name LIKE ? OR IFNULL(c.phone,'') LIKE ? OR IFNULL(c.code,'') LIKE ?
+        ORDER BY c.id DESC
+      ''', ['%$q%', '%$q%', '%$q%']);
+    }
+
+    return rows.map((r) {
+      return CustomerItem(
+        id: r['id'] as int,
+        code: r['code'] as String?,
+        name: r['name'] as String,
+        phone: r['phone'] as String?,
+        address: r['address'] as String?,
+        areaId: r['area_id'] as int?,
+        areaName: r['area_name'] as String?,
+        balance: (r['balance'] as num).toDouble(),
+        isActive: (r['is_active'] as num).toInt(),
+      );
+    }).toList();
+  }
+
+  static Future<int> addCustomer({
+    required AppUser user,
+    required String name,
+    String? phone,
+    String? address,
+    int? areaId,
+    double openingBalance = 0,
+    String? meterNumber,
+  }) async {
+    final db = await DatabaseHelper.instance.database;
+
+    final code =
+        'C-${DateTime.now().millisecondsSinceEpoch.toString().substring(7)}';
+
+    final id = await db.insert('customers', {
+      'code': code,
+      'name': name.trim(),
+      'phone': phone?.trim(),
+      'address': address?.trim(),
+      'area_id': areaId,
+      'opening_balance': openingBalance,
+      'balance': openingBalance,
+      'is_active': 1,
+    });
+
+    if (meterNumber != null && meterNumber.trim().isNotEmpty) {
+      await db.insert('customer_meters', {
+        'customer_id': id,
+        'meter_number': meterNumber.trim(),
+        'last_reading': 0,
+        'is_active': 1,
+      });
+    }
+
+    await db.insert('audit_log', {
+      'user_id': user.id,
+      'action': 'customer.create',
+      'entity': 'customers',
+      'entity_id': id,
+      'details': 'إضافة عميل جديد: ${name.trim()}',
+    });
+
+    return id;
+  }
+
+  static Future<void> updateCustomer({
+    required AppUser user,
+    required int id,
+    required String name,
+    String? phone,
+    String? address,
+    int? areaId,
+    required int isActive,
+  }) async {
+    final db = await DatabaseHelper.instance.database;
+
+    await db.update(
+      'customers',
+      {
+        'name': name.trim(),
+        'phone': phone?.trim(),
+        'address': address?.trim(),
+        'area_id': areaId,
+        'is_active': isActive,
+      },
+      where: 'id = ?',
+      whereArgs: [id],
+    );
+
+    await db.insert('audit_log', {
+      'user_id': user.id,
+      'action': 'customer.update',
+      'entity': 'customers',
+      'entity_id': id,
+      'details': 'تعديل بيانات العميل: ${name.trim()}',
+    });
+  }
+}
+
 // ==================== Splash Screen ====================
 class SplashScreen extends StatefulWidget {
   const SplashScreen({super.key});
@@ -248,6 +492,7 @@ class _SplashScreenState extends State<SplashScreen> {
   Future<void> _init() async {
     try {
       final db = await DatabaseHelper.instance.database;
+      await DatabaseHelper.instance.ensureDefaultData(db);
 
       final users = await db.query('users');
       final roles = await db.query('roles');
@@ -265,8 +510,7 @@ class _SplashScreenState extends State<SplashScreen> {
             'الإعدادات: ${settings.length}  |  الصناديق: ${funds.length}';
       });
 
-      // الانتقال لشاشة الدخول بعد لحظة قصيرة
-      await Future.delayed(const Duration(milliseconds: 1200));
+      await Future.delayed(const Duration(milliseconds: 1000));
       if (!mounted) return;
       Navigator.of(context).pushReplacement(
         MaterialPageRoute(builder: (_) => const LoginScreen()),
@@ -306,8 +550,7 @@ class _SplashScreenState extends State<SplashScreen> {
                 style: TextStyle(color: Colors.white70, fontSize: 16),
               ),
               const SizedBox(height: 40),
-              if (_loading)
-                const CircularProgressIndicator(color: Colors.white),
+              if (_loading) const CircularProgressIndicator(color: Colors.white),
               const SizedBox(height: 24),
               Text(
                 _status,
@@ -603,7 +846,6 @@ class _DashboardScreenState extends State<DashboardScreen> {
         child: ListView(
           padding: const EdgeInsets.all(16),
           children: [
-            // بطاقة المستخدم
             Card(
               child: Padding(
                 padding: const EdgeInsets.all(16),
@@ -659,10 +901,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 ),
               ),
             ),
-
             const SizedBox(height: 12),
-
-            // ملخصات سريعة
             GridView.count(
               crossAxisCount: 2,
               shrinkWrap: true,
@@ -701,7 +940,6 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 ),
               ],
             ),
-
             const SizedBox(height: 18),
             const Text(
               'الوحدات المتاحة حسب صلاحياتك',
@@ -712,8 +950,6 @@ class _DashboardScreenState extends State<DashboardScreen> {
               ),
             ),
             const SizedBox(height: 10),
-
-            // قائمة الوحدات حسب الصلاحيات
             ..._buildModules(user),
           ],
         ),
@@ -792,9 +1028,16 @@ class _DashboardScreenState extends State<DashboardScreen> {
   List<Widget> _buildModules(AppUser user) {
     final modules = <Map<String, dynamic>>[
       {
-        'title': 'العملاء',
+        'title': 'العملاء والمناطق',
         'icon': Icons.people_outline,
         'perm': 'customer.view',
+        'screen': () => CustomersScreen(user: user),
+      },
+      {
+        'title': 'الأسعار والتعرفة',
+        'icon': Icons.price_change_outlined,
+        'perm': 'customer.view',
+        'screen': () => PricesScreen(user: user),
       },
       {
         'title': 'إصدار فاتورة',
@@ -853,7 +1096,8 @@ class _DashboardScreenState extends State<DashboardScreen> {
       },
     ];
 
-    final visible = modules.where((m) => user.can(m['perm'] as String)).toList();
+    final visible =
+        modules.where((m) => user.can(m['perm'] as String)).toList();
 
     if (visible.isEmpty) {
       return [
@@ -887,18 +1131,646 @@ class _DashboardScreenState extends State<DashboardScreen> {
           ),
           trailing: const Icon(Icons.arrow_forward_ios,
               size: 16, color: AppColors.textSecondary),
-          onTap: () {
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(
-                content: Text(
-                    'وحدة «${m['title']}» ستُبنى في المراحل القادمة بإذن الله'),
-                duration: const Duration(seconds: 2),
-              ),
-            );
+          onTap: () async {
+            if (m['screen'] != null) {
+              await Navigator.of(context).push(
+                MaterialPageRoute(builder: (_) => (m['screen'] as Function())),
+              );
+              _loadStats();
+            } else {
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(
+                  content: Text(
+                      'وحدة «${m['title']}» ستُبنى في المراحل القادمة بإذن الله'),
+                  duration: const Duration(seconds: 2),
+                ),
+              );
+            }
           },
         ),
       );
     }).toList();
+  }
+}
+
+// ==================== Customers Screen ====================
+class CustomersScreen extends StatefulWidget {
+  final AppUser user;
+  const CustomersScreen({super.key, required this.user});
+
+  @override
+  State<CustomersScreen> createState() => _CustomersScreenState();
+}
+
+class _CustomersScreenState extends State<CustomersScreen> {
+  final _searchCtrl = TextEditingController();
+  List<CustomerItem> _customers = [];
+  List<AreaItem> _areas = [];
+  bool _loading = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _reload();
+  }
+
+  @override
+  void dispose() {
+    _searchCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _reload() async {
+    setState(() => _loading = true);
+    _areas = await CustomerService.getAreas();
+    _customers = await CustomerService.getCustomers(search: _searchCtrl.text);
+    if (!mounted) return;
+    setState(() => _loading = false);
+  }
+
+  Future<void> _openForm({CustomerItem? existing}) async {
+    final canCreate = widget.user.can('customer.create');
+    final canEdit = widget.user.can('customer.edit');
+
+    if (existing == null && !canCreate) {
+      _snack('ليس لديك صلاحية إضافة عملاء');
+      return;
+    }
+    if (existing != null && !canEdit) {
+      _snack('ليس لديك صلاحية تعديل العملاء');
+      return;
+    }
+
+    final nameCtrl = TextEditingController(text: existing?.name ?? '');
+    final phoneCtrl = TextEditingController(text: existing?.phone ?? '');
+    final addressCtrl = TextEditingController(text: existing?.address ?? '');
+    final openingCtrl = TextEditingController(text: '0');
+    final meterCtrl = TextEditingController();
+    int? selectedAreaId = existing?.areaId ??
+        (_areas.isNotEmpty ? _areas.first.id : null);
+    bool isActive = existing == null ? true : existing.isActive == 1;
+
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (ctx) {
+        return StatefulBuilder(
+          builder: (ctx, setDState) {
+            return AlertDialog(
+              title: Text(existing == null ? 'إضافة عميل' : 'تعديل عميل'),
+              content: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    TextField(
+                      controller: nameCtrl,
+                      decoration:
+                          const InputDecoration(labelText: 'اسم العميل *'),
+                    ),
+                    const SizedBox(height: 10),
+                    TextField(
+                      controller: phoneCtrl,
+                      keyboardType: TextInputType.phone,
+                      decoration: const InputDecoration(labelText: 'الهاتف'),
+                    ),
+                    const SizedBox(height: 10),
+                    TextField(
+                      controller: addressCtrl,
+                      decoration: const InputDecoration(labelText: 'العنوان'),
+                    ),
+                    const SizedBox(height: 10),
+                    DropdownButtonFormField<int>(
+                      value: selectedAreaId,
+                      decoration: const InputDecoration(labelText: 'المنطقة'),
+                      items: _areas
+                          .map((a) => DropdownMenuItem<int>(
+                                value: a.id,
+                                child: Text(a.name),
+                              ))
+                          .toList(),
+                      onChanged: (v) => setDState(() => selectedAreaId = v),
+                    ),
+                    if (existing == null) ...[
+                      const SizedBox(height: 10),
+                      TextField(
+                        controller: openingCtrl,
+                        keyboardType:
+                            const TextInputType.numberWithOptions(decimal: true),
+                        decoration: const InputDecoration(
+                          labelText: 'الرصيد الافتتاحي (مديونية)',
+                          hintText: 'موجب = مدين، سالب = دائن',
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      TextField(
+                        controller: meterCtrl,
+                        decoration:
+                            const InputDecoration(labelText: 'رقم العداد (اختياري)'),
+                      ),
+                    ] else ...[
+                      const SizedBox(height: 6),
+                      SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('الحساب نشط'),
+                        value: isActive,
+                        onChanged: (v) => setDState(() => isActive = v),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx, false),
+                  child: const Text('إلغاء'),
+                ),
+                ElevatedButton(
+                  onPressed: () async {
+                    if (nameCtrl.text.trim().isEmpty) {
+                      _snack('اسم العميل مطلوب');
+                      return;
+                    }
+                    if (existing == null) {
+                      final opening =
+                          double.tryParse(openingCtrl.text.trim()) ?? 0;
+                      await CustomerService.addCustomer(
+                        user: widget.user,
+                        name: nameCtrl.text,
+                        phone: phoneCtrl.text,
+                        address: addressCtrl.text,
+                        areaId: selectedAreaId,
+                        openingBalance: opening,
+                        meterNumber: meterCtrl.text,
+                      );
+                    } else {
+                      await CustomerService.updateCustomer(
+                        user: widget.user,
+                        id: existing.id,
+                        name: nameCtrl.text,
+                        phone: phoneCtrl.text,
+                        address: addressCtrl.text,
+                        areaId: selectedAreaId,
+                        isActive: isActive ? 1 : 0,
+                      );
+                    }
+                    if (ctx.mounted) Navigator.pop(ctx, true);
+                  },
+                  child: const Text('حفظ'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+
+    if (saved == true) _reload();
+  }
+
+  Future<void> _openAreasDialog() async {
+    final nameCtrl = TextEditingController();
+    await showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('إدارة المناطق'),
+        content: SizedBox(
+          width: double.maxFinite,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (widget.user.can('customer.create'))
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: nameCtrl,
+                        decoration:
+                            const InputDecoration(labelText: 'اسم منطقة جديدة'),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    ElevatedButton(
+                      onPressed: () async {
+                        final err =
+                            await CustomerService.addArea(widget.user, nameCtrl.text);
+                        if (err != null) {
+                          _snack(err);
+                        } else {
+                          nameCtrl.clear();
+                          _areas = await CustomerService.getAreas();
+                          if (ctx.mounted) setState(() {});
+                        }
+                      },
+                      child: const Text('إضافة'),
+                    ),
+                  ],
+                ),
+              const SizedBox(height: 10),
+              Flexible(
+                child: ListView(
+                  shrinkWrap: true,
+                  children: _areas
+                      .map((a) => ListTile(
+                            dense: true,
+                            leading: const Icon(Icons.location_on_outlined),
+                            title: Text(a.name),
+                          ))
+                      .toList(),
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('إغلاق'),
+          ),
+        ],
+      ),
+    );
+    _reload();
+  }
+
+  void _snack(String msg) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(msg), duration: const Duration(seconds: 2)),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final canCreate = widget.user.can('customer.create');
+
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('العملاء والمناطق'),
+        actions: [
+          IconButton(
+            tooltip: 'المناطق',
+            icon: const Icon(Icons.location_city_outlined),
+            onPressed: _openAreasDialog,
+          ),
+        ],
+      ),
+      floatingActionButton: canCreate
+          ? FloatingActionButton.extended(
+              onPressed: () => _openForm(),
+              icon: const Icon(Icons.person_add_alt_1),
+              label: const Text('عميل جديد'),
+            )
+          : null,
+      body: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.all(12),
+            child: TextField(
+              controller: _searchCtrl,
+              onChanged: (_) => _reload(),
+              decoration: const InputDecoration(
+                hintText: 'بحث بالاسم أو الهاتف أو الكود...',
+                prefixIcon: Icon(Icons.search),
+              ),
+            ),
+          ),
+          Expanded(
+            child: _loading
+                ? const Center(child: CircularProgressIndicator())
+                : _customers.isEmpty
+                    ? const Center(
+                        child: Text(
+                          'لا يوجد عملاء بعد. اضغط «عميل جديد» للإضافة.',
+                          style: TextStyle(color: AppColors.textSecondary),
+                        ),
+                      )
+                    : RefreshIndicator(
+                        onRefresh: _reload,
+                        child: ListView.builder(
+                          padding: const EdgeInsets.fromLTRB(12, 0, 12, 80),
+                          itemCount: _customers.length,
+                          itemBuilder: (_, i) {
+                            final c = _customers[i];
+                            final bal = c.balance;
+                            final balColor = bal > 0
+                                ? AppColors.error
+                                : (bal < 0
+                                    ? AppColors.success
+                                    : AppColors.textSecondary);
+                            final balLabel = bal > 0
+                                ? 'مدين: ${bal.toStringAsFixed(0)} ريال'
+                                : (bal < 0
+                                    ? 'دائن: ${bal.abs().toStringAsFixed(0)} ريال'
+                                    : 'الرصيد: 0 ريال');
+
+                            return Card(
+                              margin: const EdgeInsets.only(bottom: 10),
+                              child: ListTile(
+                                leading: CircleAvatar(
+                                  backgroundColor:
+                                      AppColors.primary.withOpacity(0.10),
+                                  child: Text(
+                                    c.name.isNotEmpty ? c.name[0] : '؟',
+                                    style: const TextStyle(
+                                      color: AppColors.primary,
+                                      fontWeight: FontWeight.bold,
+                                    ),
+                                  ),
+                                ),
+                                title: Text(
+                                  c.name,
+                                  style: TextStyle(
+                                    fontWeight: FontWeight.w600,
+                                    color: c.isActive == 1
+                                        ? AppColors.textPrimary
+                                        : AppColors.textSecondary,
+                                  ),
+                                ),
+                                subtitle: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      '${c.areaName ?? 'بدون منطقة'}${c.phone != null && c.phone!.isNotEmpty ? ' • ${c.phone}' : ''}',
+                                      style: const TextStyle(fontSize: 12),
+                                    ),
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      balLabel,
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        color: balColor,
+                                        fontWeight: FontWeight.bold,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                trailing: c.isActive == 1
+                                    ? null
+                                    : const Chip(
+                                        label: Text('موقوف',
+                                            style: TextStyle(fontSize: 10)),
+                                      ),
+                                onTap: () => _openForm(existing: c),
+                              ),
+                            );
+                          },
+                        ),
+                      ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+// ==================== Prices Screen ====================
+class PricesScreen extends StatefulWidget {
+  final AppUser user;
+  const PricesScreen({super.key, required this.user});
+
+  @override
+  State<PricesScreen> createState() => _PricesScreenState();
+}
+
+class _PricesScreenState extends State<PricesScreen> {
+  double _defaultPrice = 2300;
+  List<Map<String, Object?>> _rows = [];
+  List<Map<String, Object?>> _serviceTypes = [];
+  List<AreaItem> _areas = [];
+  bool _loading = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _reload();
+  }
+
+  Future<void> _reload() async {
+    setState(() => _loading = true);
+    final db = await DatabaseHelper.instance.database;
+
+    _defaultPrice = await PriceService.getEffectivePrice();
+    _serviceTypes = await db.query('service_types', orderBy: 'id ASC');
+    _areas = await CustomerService.getAreas();
+
+    _rows = await db.rawQuery('''
+      SELECT p.*, s.name AS service_name, a.name AS area_name
+      FROM price_list p
+      LEFT JOIN service_types s ON s.id = p.service_type_id
+      LEFT JOIN areas a ON a.id = p.area_id
+      ORDER BY p.id DESC
+      LIMIT 50
+    ''');
+
+    if (!mounted) return;
+    setState(() => _loading = false);
+  }
+
+  Future<void> _openPriceDialog() async {
+    if (!widget.user.can('price.manage')) {
+      _snack('لا تملك صلاحية تعديل الأسعار (للمدير فقط)');
+      return;
+    }
+
+    final priceCtrl =
+        TextEditingController(text: _defaultPrice.toStringAsFixed(0));
+    int? serviceId =
+        _serviceTypes.isNotEmpty ? _serviceTypes.first['id'] as int : null;
+    int? areaId = null;
+
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDState) => AlertDialog(
+          title: const Text('تعرفة جديدة'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextField(
+                  controller: priceCtrl,
+                  keyboardType:
+                      const TextInputType.numberWithOptions(decimal: true),
+                  decoration: const InputDecoration(
+                    labelText: 'السعر لكل 1000 لتر (ريال) *',
+                  ),
+                ),
+                const SizedBox(height: 10),
+                DropdownButtonFormField<int>(
+                  value: serviceId,
+                  decoration: const InputDecoration(labelText: 'نوع الخدمة'),
+                  items: _serviceTypes
+                      .map((s) => DropdownMenuItem<int>(
+                            value: s['id'] as int,
+                            child: Text(s['name'] as String),
+                          ))
+                      .toList(),
+                  onChanged: (v) => setDState(() => serviceId = v),
+                ),
+                const SizedBox(height: 10),
+                DropdownButtonFormField<int?>(
+                  value: areaId,
+                  decoration: const InputDecoration(labelText: 'المنطقة (اختياري)'),
+                  items: [
+                    const DropdownMenuItem<int?>(
+                      value: null,
+                      child: Text('جميع المناطق'),
+                    ),
+                    ..._areas.map((a) => DropdownMenuItem<int?>(
+                          value: a.id,
+                          child: Text(a.name),
+                        )),
+                  ],
+                  onChanged: (v) => setDState(() => areaId = v),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('إلغاء'),
+            ),
+            ElevatedButton(
+              onPressed: () async {
+                final price = double.tryParse(priceCtrl.text.trim());
+                if (price == null || price <= 0) {
+                  _snack('أدخل سعراً صحيحاً');
+                  return;
+                }
+                final err = await PriceService.setPrice(
+                  user: widget.user,
+                  pricePer1000l: price,
+                  serviceTypeId: serviceId,
+                  areaId: areaId,
+                );
+                if (err != null) {
+                  _snack(err);
+                } else if (ctx.mounted) {
+                  Navigator.pop(ctx, true);
+                }
+              },
+              child: const Text('حفظ'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    if (saved == true) _reload();
+  }
+
+  void _snack(String msg) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(msg), duration: const Duration(seconds: 2)),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final canManage = widget.user.can('price.manage');
+
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('الأسعار والتعرفة'),
+        actions: [
+          if (canManage)
+            IconButton(
+              tooltip: 'إضافة تعرفة',
+              icon: const Icon(Icons.add),
+              onPressed: _openPriceDialog,
+            ),
+        ],
+      ),
+      body: _loading
+          ? const Center(child: CircularProgressIndicator())
+          : ListView(
+              padding: const EdgeInsets.all(16),
+              children: [
+                Card(
+                  child: Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text(
+                          'السعر الافتراضي المعتمد',
+                          style: TextStyle(
+                            color: AppColors.textSecondary,
+                            fontSize: 13,
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          '${_defaultPrice.toStringAsFixed(0)} ريال / 1000 لتر',
+                          style: const TextStyle(
+                            fontSize: 22,
+                            fontWeight: FontWeight.bold,
+                            color: AppColors.primary,
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        Text(
+                          canManage
+                              ? 'يمكنك إضافة تعرفة مخصصة حسب الخدمة أو المنطقة.'
+                              : 'تعديل الأسعار متاح للمدير فقط حسب قواعد العمل.',
+                          style: const TextStyle(
+                            fontSize: 12,
+                            color: AppColors.textSecondary,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 14),
+                const Text(
+                  'سجل التعرفات',
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                if (_rows.isEmpty)
+                  const Card(
+                    child: Padding(
+                      padding: EdgeInsets.all(16),
+                      child: Text(
+                        'لا توجد تعرفات مخصصة بعد، يتم استخدام السعر الافتراضي.',
+                        style: TextStyle(color: AppColors.textSecondary),
+                      ),
+                    ),
+                  )
+                else
+                  ..._rows.map((r) {
+                    final price =
+                        (r['price_per_1000l'] as num).toDouble();
+                    final service =
+                        (r['service_name'] as String?) ?? 'جميع الخدمات';
+                    final area =
+                        (r['area_name'] as String?) ?? 'جميع المناطق';
+                    return Card(
+                      margin: const EdgeInsets.only(bottom: 10),
+                      child: ListTile(
+                        leading: const CircleAvatar(
+                          backgroundColor: Color(0x1F1565C0),
+                          child: Icon(Icons.price_change_outlined,
+                              color: AppColors.primary),
+                        ),
+                        title: Text('${price.toStringAsFixed(0)} ريال / 1000 لتر'),
+                        subtitle: Text(
+                          '$service • $area\nابتداءً من: ${r['effective_from']}',
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                        isThreeLine: true,
+                      ),
+                    );
+                  }),
+              ],
+            ),
+    );
   }
 }
 
@@ -931,10 +1803,23 @@ class DatabaseHelper {
         await MigrationV1.createSchema(db);
         await SeedData.seed(db);
       },
-      onUpgrade: (db, oldVersion, newVersion) async {
-        // ترقيات مستقبلية
-      },
+      onUpgrade: (db, oldVersion, newVersion) async {},
     );
+  }
+
+  Future<void> ensureDefaultData(Database db) async {
+    final count = Sqflite.firstIntValue(
+            await db.rawQuery('SELECT COUNT(*) FROM price_list')) ??
+        0;
+    if (count == 0) {
+      final today = DateTime.now().toIso8601String().substring(0, 10);
+      await db.insert('price_list', {
+        'service_type_id': 1,
+        'area_id': 1,
+        'price_per_1000l': 2300,
+        'effective_from': today,
+      });
+    }
   }
 
   Future<void> close() async {
@@ -948,7 +1833,6 @@ class MigrationV1 {
   static Future<void> createSchema(Database db) async {
     final batch = db.batch();
 
-    // ==================== الأمان ====================
     batch.execute('''
       CREATE TABLE roles (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -999,7 +1883,6 @@ class MigrationV1 {
       )
     ''');
 
-    // ==================== العملاء ====================
     batch.execute('''
       CREATE TABLE areas (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1045,7 +1928,6 @@ class MigrationV1 {
       )
     ''');
 
-    // ==================== الخدمات والأسعار ====================
     batch.execute('''
       CREATE TABLE service_types (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1066,7 +1948,6 @@ class MigrationV1 {
       )
     ''');
 
-    // ==================== الفواتير ====================
     batch.execute('''
       CREATE TABLE invoices (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1102,7 +1983,6 @@ class MigrationV1 {
       )
     ''');
 
-    // ==================== الدفع ====================
     batch.execute('''
       CREATE TABLE payments (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1128,7 +2008,6 @@ class MigrationV1 {
       )
     ''');
 
-    // ==================== الموظفون ====================
     batch.execute('''
       CREATE TABLE employees (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1203,7 +2082,6 @@ class MigrationV1 {
       )
     ''');
 
-    // ==================== الشريك والتوزيع ====================
     batch.execute('''
       CREATE TABLE partners (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1337,7 +2215,6 @@ class MigrationV1 {
       )
     ''');
 
-    // ==================== المحاسبة ====================
     batch.execute('''
       CREATE TABLE chart_of_accounts (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1380,7 +2257,6 @@ class MigrationV1 {
       )
     ''');
 
-    // ==================== المصروفات والإيرادات والصندوق ====================
     batch.execute('''
       CREATE TABLE expenses (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1425,7 +2301,6 @@ class MigrationV1 {
       )
     ''');
 
-    // ==================== النظام ====================
     batch.execute('''
       CREATE TABLE app_settings (
         key TEXT PRIMARY KEY,
@@ -1444,7 +2319,6 @@ class MigrationV1 {
       )
     ''');
 
-    // ==================== الفهارس ====================
     batch.execute('CREATE INDEX idx_users_role ON users(role_id)');
     batch.execute('CREATE INDEX idx_invoices_customer ON invoices(customer_id)');
     batch.execute('CREATE INDEX idx_invoices_status ON invoices(status)');
@@ -1475,6 +2349,7 @@ class SeedData {
     await _seedSettings(db);
     await _seedOperatingFunds(db);
     await _seedBasicLookups(db);
+    await _seedDefaultPrice(db);
     await _seedAdminUser(db);
   }
 
@@ -1544,7 +2419,8 @@ class SeedData {
       'admin': permIdByCode.keys.toList(),
       'accountant': [
         'invoice.create', 'invoice.view', 'invoice.cancel',
-        'customer.view', 'payment.create', 'payment.view',
+        'customer.create', 'customer.edit', 'customer.view',
+        'payment.create', 'payment.view',
         'distribution.post', 'distribution.view',
         'payout.create', 'payout.view',
         'expense.manage', 'revenue.manage', 'fund.manage',
@@ -1646,6 +2522,16 @@ class SeedData {
     await db.insert('areas', {'name': 'المنطقة الرئيسية'});
     await db.insert('service_types', {'name': 'تعبئة مياه'});
     await db.insert('service_types', {'name': 'توصيل مياه'});
+  }
+
+  static Future<void> _seedDefaultPrice(DatabaseExecutor db) async {
+    final today = DateTime.now().toIso8601String().substring(0, 10);
+    await db.insert('price_list', {
+      'service_type_id': 1,
+      'area_id': 1,
+      'price_per_1000l': 2300,
+      'effective_from': today,
+    });
   }
 
   static Future<void> _seedAdminUser(DatabaseExecutor db) async {
