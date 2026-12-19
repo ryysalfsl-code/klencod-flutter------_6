@@ -63,6 +63,23 @@ class AppTheme {
           ),
         ),
       ),
+      inputDecorationTheme: InputDecorationTheme(
+        filled: true,
+        fillColor: Colors.white,
+        contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
+        border: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(10),
+          borderSide: const BorderSide(color: AppColors.divider),
+        ),
+        enabledBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(10),
+          borderSide: const BorderSide(color: AppColors.divider),
+        ),
+        focusedBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(10),
+          borderSide: const BorderSide(color: AppColors.primary, width: 2),
+        ),
+      ),
     );
   }
 }
@@ -90,6 +107,123 @@ class SaqyakApp extends StatelessWidget {
       ),
       home: const SplashScreen(),
     );
+  }
+}
+
+// ==================== Models ====================
+class AppUser {
+  final int id;
+  final String username;
+  final String fullName;
+  final String roleName;
+  final List<String> permissions;
+
+  AppUser({
+    required this.id,
+    required this.username,
+    required this.fullName,
+    required this.roleName,
+    required this.permissions,
+  });
+
+  bool can(String permissionCode) => permissions.contains(permissionCode);
+}
+
+class AuthResult {
+  final bool success;
+  final AppUser? user;
+  final String? message;
+
+  AuthResult._(this.success, this.user, this.message);
+
+  factory AuthResult.ok(AppUser user) => AuthResult._(true, user, null);
+  factory AuthResult.fail(String message) => AuthResult._(false, null, message);
+}
+
+// ==================== Auth Service ====================
+class AuthService {
+  static Future<AuthResult> login(String username, String password) async {
+    final db = await DatabaseHelper.instance.database;
+    final trimmed = username.trim();
+
+    if (trimmed.isEmpty || password.isEmpty) {
+      return AuthResult.fail('يرجى إدخال اسم المستخدم وكلمة المرور');
+    }
+
+    final users = await db.query(
+      'users',
+      where: 'username = ? AND is_active = 1',
+      whereArgs: [trimmed],
+      limit: 1,
+    );
+
+    if (users.isEmpty) {
+      return AuthResult.fail('اسم المستخدم غير موجود أو الحساب موقوف');
+    }
+
+    final row = users.first;
+    final salt = row['salt'] as String;
+    final storedHash = row['password_hash'] as String;
+    final computed = sha256.convert(utf8.encode('$salt:$password')).toString();
+
+    if (computed != storedHash) {
+      return AuthResult.fail('كلمة المرور غير صحيحة');
+    }
+
+    final userId = row['id'] as int;
+    final roleId = row['role_id'] as int;
+
+    // الدور
+    final roleRows = await db.query(
+      'roles',
+      where: 'id = ?',
+      whereArgs: [roleId],
+      limit: 1,
+    );
+    final roleName = roleRows.isNotEmpty
+        ? roleRows.first['name'] as String
+        : 'unknown';
+
+    // الصلاحيات
+    final permRows = await db.rawQuery('''
+      SELECT p.code FROM permissions p
+      INNER JOIN role_permissions rp ON rp.permission_id = p.id
+      WHERE rp.role_id = ?
+    ''', [roleId]);
+    final permissions =
+        permRows.map((e) => e['code'] as String).toList();
+
+    // سجل التدقيق
+    await db.insert('audit_log', {
+      'user_id': userId,
+      'action': 'login',
+      'entity': 'users',
+      'entity_id': userId,
+      'details': 'تسجيل دخول المستخدم $trimmed',
+    });
+
+    final user = AppUser(
+      id: userId,
+      username: trimmed,
+      fullName: row['full_name'] as String,
+      roleName: roleName,
+      permissions: permissions,
+    );
+
+    return AuthResult.ok(user);
+  }
+
+  static Future<void> logoutLog(AppUser user) async {
+    try {
+      final db = await DatabaseHelper.instance.database;
+      await db.insert('audit_log', {
+        'user_id': user.id,
+        'action': 'logout',
+        'entity': 'users',
+        'entity_id': user.id,
+        'details': 'تسجيل خروج المستخدم ${user.username}',
+      });
+    } catch (_) {}
   }
 }
 
@@ -130,6 +264,13 @@ class _SplashScreenState extends State<SplashScreen> {
             'الصلاحيات: ${permissions.length}  |  الحسابات: ${accounts.length}\n'
             'الإعدادات: ${settings.length}  |  الصناديق: ${funds.length}';
       });
+
+      // الانتقال لشاشة الدخول بعد لحظة قصيرة
+      await Future.delayed(const Duration(milliseconds: 1200));
+      if (!mounted) return;
+      Navigator.of(context).pushReplacement(
+        MaterialPageRoute(builder: (_) => const LoginScreen()),
+      );
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -178,6 +319,586 @@ class _SplashScreenState extends State<SplashScreen> {
         ),
       ),
     );
+  }
+}
+
+// ==================== Login Screen ====================
+class LoginScreen extends StatefulWidget {
+  const LoginScreen({super.key});
+
+  @override
+  State<LoginScreen> createState() => _LoginScreenState();
+}
+
+class _LoginScreenState extends State<LoginScreen> {
+  final _formKey = GlobalKey<FormState>();
+  final _usernameCtrl = TextEditingController();
+  final _passwordCtrl = TextEditingController();
+
+  bool _loading = false;
+  bool _obscure = true;
+  String? _error;
+
+  @override
+  void dispose() {
+    _usernameCtrl.dispose();
+    _passwordCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (!_formKey.currentState!.validate()) return;
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+
+    final res = await AuthService.login(
+      _usernameCtrl.text,
+      _passwordCtrl.text,
+    );
+
+    if (!mounted) return;
+    if (res.success && res.user != null) {
+      Navigator.of(context).pushReplacement(
+        MaterialPageRoute(builder: (_) => DashboardScreen(user: res.user!)),
+      );
+    } else {
+      setState(() {
+        _loading = false;
+        _error = res.message ?? 'فشل تسجيل الدخول';
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: AppColors.primary,
+      body: SafeArea(
+        child: Center(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(24),
+            child: Card(
+              elevation: 6,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(18),
+              ),
+              child: Padding(
+                padding: const EdgeInsets.all(22),
+                child: Form(
+                  key: _formKey,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(Icons.water_drop,
+                          color: AppColors.primary, size: 64),
+                      const SizedBox(height: 8),
+                      const Text(
+                        AppStrings.appName,
+                        style: TextStyle(
+                          fontSize: 22,
+                          fontWeight: FontWeight.bold,
+                          color: AppColors.primaryDark,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      const Text(
+                        'تسجيل الدخول إلى النظام',
+                        style: TextStyle(
+                          fontSize: 14,
+                          color: AppColors.textSecondary,
+                        ),
+                      ),
+                      const SizedBox(height: 20),
+                      TextFormField(
+                        controller: _usernameCtrl,
+                        textInputAction: TextInputAction.next,
+                        decoration: const InputDecoration(
+                          labelText: 'اسم المستخدم',
+                          prefixIcon: Icon(Icons.person_outline),
+                        ),
+                        validator: (v) => (v == null || v.trim().isEmpty)
+                            ? 'أدخل اسم المستخدم'
+                            : null,
+                      ),
+                      const SizedBox(height: 14),
+                      TextFormField(
+                        controller: _passwordCtrl,
+                        obscureText: _obscure,
+                        textInputAction: TextInputAction.done,
+                        onFieldSubmitted: (_) => _submit(),
+                        decoration: InputDecoration(
+                          labelText: 'كلمة المرور',
+                          prefixIcon: const Icon(Icons.lock_outline),
+                          suffixIcon: IconButton(
+                            icon: Icon(_obscure
+                                ? Icons.visibility_outlined
+                                : Icons.visibility_off_outlined),
+                            onPressed: () =>
+                                setState(() => _obscure = !_obscure),
+                          ),
+                        ),
+                        validator: (v) => (v == null || v.isEmpty)
+                            ? 'أدخل كلمة المرور'
+                            : null,
+                      ),
+                      if (_error != null) ...[
+                        const SizedBox(height: 12),
+                        Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.all(10),
+                          decoration: BoxDecoration(
+                            color: AppColors.error.withOpacity(0.08),
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(
+                              color: AppColors.error.withOpacity(0.4),
+                            ),
+                          ),
+                          child: Text(
+                            _error!,
+                            style: const TextStyle(
+                              color: AppColors.error,
+                              fontSize: 13,
+                            ),
+                            textAlign: TextAlign.center,
+                          ),
+                        ),
+                      ],
+                      const SizedBox(height: 18),
+                      SizedBox(
+                        width: double.infinity,
+                        child: ElevatedButton(
+                          onPressed: _loading ? null : _submit,
+                          child: _loading
+                              ? const SizedBox(
+                                  height: 20,
+                                  width: 20,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    color: Colors.white,
+                                  ),
+                                )
+                              : const Text(
+                                  'دخول',
+                                  style: TextStyle(
+                                    fontSize: 16,
+                                    fontWeight: FontWeight.bold,
+                                  ),
+                                ),
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      const Text(
+                        'المستخدم الافتراضي: admin / admin123',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: AppColors.textSecondary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+// ==================== Dashboard Screen ====================
+class DashboardScreen extends StatefulWidget {
+  final AppUser user;
+  const DashboardScreen({super.key, required this.user});
+
+  @override
+  State<DashboardScreen> createState() => _DashboardScreenState();
+}
+
+class _DashboardScreenState extends State<DashboardScreen> {
+  int _customersCount = 0;
+  int _invoicesCount = 0;
+  double _cashBalance = 0;
+  double _unpaidTotal = 0;
+  bool _loading = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadStats();
+  }
+
+  Future<void> _loadStats() async {
+    try {
+      final db = await DatabaseHelper.instance.database;
+
+      final c = await db.rawQuery('SELECT COUNT(*) AS c FROM customers');
+      final i = await db.rawQuery('SELECT COUNT(*) AS c FROM invoices');
+      final cash = await db.rawQuery(
+          'SELECT COALESCE(SUM(debit - credit), 0) AS bal FROM journal_entry_lines l INNER JOIN chart_of_accounts a ON a.id = l.account_id WHERE a.code = ?',
+          ['1100']);
+      final unpaid = await db.rawQuery(
+          "SELECT COALESCE(SUM(remaining), 0) AS s FROM invoices WHERE status IN ('issued','partial')");
+
+      if (!mounted) return;
+      setState(() {
+        _customersCount = (c.first['c'] as num).toInt();
+        _invoicesCount = (i.first['c'] as num).toInt();
+        _cashBalance = (cash.first['bal'] as num).toDouble();
+        _unpaidTotal = (unpaid.first['s'] as num).toDouble();
+        _loading = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _logout() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('تسجيل الخروج'),
+        content: const Text('هل تريد تسجيل الخروج من التطبيق؟'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('إلغاء'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('خروج'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true && mounted) {
+      await AuthService.logoutLog(widget.user);
+      if (!mounted) return;
+      Navigator.of(context).pushReplacement(
+        MaterialPageRoute(builder: (_) => const LoginScreen()),
+      );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final user = widget.user;
+
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('لوحة التحكم'),
+        actions: [
+          IconButton(
+            tooltip: 'تسجيل الخروج',
+            icon: const Icon(Icons.logout),
+            onPressed: _logout,
+          ),
+        ],
+      ),
+      body: RefreshIndicator(
+        onRefresh: _loadStats,
+        child: ListView(
+          padding: const EdgeInsets.all(16),
+          children: [
+            // بطاقة المستخدم
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Row(
+                  children: [
+                    CircleAvatar(
+                      radius: 26,
+                      backgroundColor: AppColors.primary.withOpacity(0.12),
+                      child: const Icon(Icons.person,
+                          color: AppColors.primary, size: 28),
+                    ),
+                    const SizedBox(width: 14),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            user.fullName,
+                            style: const TextStyle(
+                              fontSize: 18,
+                              fontWeight: FontWeight.bold,
+                              color: AppColors.textPrimary,
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            'الدور: ${_roleArabic(user.roleName)}  •  ${user.username}',
+                            style: const TextStyle(
+                              fontSize: 13,
+                              color: AppColors.textSecondary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 10, vertical: 6),
+                      decoration: BoxDecoration(
+                        color: AppColors.success.withOpacity(0.12),
+                        borderRadius: BorderRadius.circular(20),
+                      ),
+                      child: Text(
+                        '${user.permissions.length} صلاحية',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          color: AppColors.success,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+
+            const SizedBox(height: 12),
+
+            // ملخصات سريعة
+            GridView.count(
+              crossAxisCount: 2,
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              crossAxisSpacing: 12,
+              mainAxisSpacing: 12,
+              childAspectRatio: 1.7,
+              children: [
+                _statCard(
+                  title: 'العملاء',
+                  value: _loading ? '...' : '$_customersCount',
+                  icon: Icons.people_alt_outlined,
+                  color: AppColors.primary,
+                ),
+                _statCard(
+                  title: 'الفواتير',
+                  value: _loading ? '...' : '$_invoicesCount',
+                  icon: Icons.receipt_long_outlined,
+                  color: AppColors.accent,
+                ),
+                _statCard(
+                  title: 'الصندوق',
+                  value: _loading
+                      ? '...'
+                      : '${_cashBalance.toStringAsFixed(0)} ريال',
+                  icon: Icons.account_balance_wallet_outlined,
+                  color: AppColors.success,
+                ),
+                _statCard(
+                  title: 'ديون غير محصلة',
+                  value: _loading
+                      ? '...'
+                      : '${_unpaidTotal.toStringAsFixed(0)} ريال',
+                  icon: Icons.warning_amber_rounded,
+                  color: AppColors.warning,
+                ),
+              ],
+            ),
+
+            const SizedBox(height: 18),
+            const Text(
+              'الوحدات المتاحة حسب صلاحياتك',
+              style: TextStyle(
+                fontSize: 16,
+                fontWeight: FontWeight.bold,
+                color: AppColors.textPrimary,
+              ),
+            ),
+            const SizedBox(height: 10),
+
+            // قائمة الوحدات حسب الصلاحيات
+            ..._buildModules(user),
+          ],
+        ),
+      ),
+    );
+  }
+
+  String _roleArabic(String role) {
+    switch (role) {
+      case 'admin':
+        return 'المدير العام';
+      case 'accountant':
+        return 'محاسب';
+      case 'filler':
+        return 'موظف تعبئة';
+      case 'motor':
+        return 'موظف ماطور';
+      case 'viewer':
+        return 'مشاهدة فقط';
+      default:
+        return role;
+    }
+  }
+
+  Widget _statCard({
+    required String title,
+    required String value,
+    required IconData icon,
+    required Color color,
+  }) {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Row(
+          children: [
+            Container(
+              padding: const EdgeInsets.all(8),
+              decoration: BoxDecoration(
+                color: color.withOpacity(0.12),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Icon(icon, color: color, size: 22),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Text(
+                    title,
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: AppColors.textSecondary,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    value,
+                    style: const TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.bold,
+                      color: AppColors.textPrimary,
+                    ),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  List<Widget> _buildModules(AppUser user) {
+    final modules = <Map<String, dynamic>>[
+      {
+        'title': 'العملاء',
+        'icon': Icons.people_outline,
+        'perm': 'customer.view',
+      },
+      {
+        'title': 'إصدار فاتورة',
+        'icon': Icons.post_add_outlined,
+        'perm': 'invoice.create',
+      },
+      {
+        'title': 'الفواتير',
+        'icon': Icons.receipt_long_outlined,
+        'perm': 'invoice.view',
+      },
+      {
+        'title': 'التحصيل والمدفوعات',
+        'icon': Icons.payments_outlined,
+        'perm': 'payment.create',
+      },
+      {
+        'title': 'قواعد التوزيع',
+        'icon': Icons.call_split,
+        'perm': 'distribution.rule.manage',
+      },
+      {
+        'title': 'المستحقات والصرف',
+        'icon': Icons.account_balance_outlined,
+        'perm': 'distribution.view',
+      },
+      {
+        'title': 'الموظفون',
+        'icon': Icons.badge_outlined,
+        'perm': 'employee.manage',
+      },
+      {
+        'title': 'الرواتب والسلف',
+        'icon': Icons.money_outlined,
+        'perm': 'salary.manage',
+      },
+      {
+        'title': 'المصروفات والصندوق',
+        'icon': Icons.request_quote_outlined,
+        'perm': 'expense.manage',
+      },
+      {
+        'title': 'التقارير',
+        'icon': Icons.bar_chart_outlined,
+        'perm': 'report.profit_loss',
+      },
+      {
+        'title': 'الإعدادات والصلاحيات',
+        'icon': Icons.settings_outlined,
+        'perm': 'settings.manage',
+      },
+      {
+        'title': 'النسخ الاحتياطي',
+        'icon': Icons.backup_outlined,
+        'perm': 'backup.create',
+      },
+    ];
+
+    final visible = modules.where((m) => user.can(m['perm'] as String)).toList();
+
+    if (visible.isEmpty) {
+      return [
+        const Card(
+          child: Padding(
+            padding: EdgeInsets.all(16),
+            child: Text(
+              'لا توجد وحدات متاحة لصلاحياتك الحالية.',
+              textAlign: TextAlign.center,
+              style: TextStyle(color: AppColors.textSecondary),
+            ),
+          ),
+        ),
+      ];
+    }
+
+    return visible.map((m) {
+      return Card(
+        margin: const EdgeInsets.only(bottom: 10),
+        child: ListTile(
+          leading: CircleAvatar(
+            backgroundColor: AppColors.primary.withOpacity(0.10),
+            child: Icon(m['icon'] as IconData, color: AppColors.primary),
+          ),
+          title: Text(
+            m['title'] as String,
+            style: const TextStyle(
+              fontWeight: FontWeight.w600,
+              color: AppColors.textPrimary,
+            ),
+          ),
+          trailing: const Icon(Icons.arrow_forward_ios,
+              size: 16, color: AppColors.textSecondary),
+          onTap: () {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text(
+                    'وحدة «${m['title']}» ستُبنى في المراحل القادمة بإذن الله'),
+                duration: const Duration(seconds: 2),
+              ),
+            );
+          },
+        ),
+      );
+    }).toList();
   }
 }
 
