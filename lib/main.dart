@@ -1,7 +1,7 @@
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
-import 'package:path/path.dart';
+import 'package:path/path.dart' show join;
 import 'package:sqflite/sqflite.dart';
 import 'package:crypto/crypto.dart';
 
